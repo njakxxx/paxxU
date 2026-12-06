@@ -5,6 +5,12 @@ name: paxx12 + R3men Bed Firmware
 # Firmware bauen und als Release in DIESEM Repo veröffentlichen (inkl. .bin zum Download).
 
 on:
+  # Änderung am Mod oder am Workflow -> automatisch neu bauen (auch wenn es das Release schon gibt)
+  push:
+    branches: [develop]
+    paths:
+      - "mod/**"
+      - ".github/workflows/build-r3men.yml"
   schedule:
     - cron: "23 */6 * * *"          # alle 6 Stunden (UTC)
   workflow_dispatch:
@@ -41,7 +47,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           IN_TAG: ${{ inputs.tag }}
-          FORCE: ${{ inputs.force }}
+          FORCE: ${{ inputs.force || github.event_name == 'push' }}
         run: |
           set -euo pipefail
           TAG="${IN_TAG:-}"
@@ -90,7 +96,9 @@ jobs:
           N="${TAG##*-}"                       # v2.0.0-paxx12-24 -> 24
           VER="paxxU-${SM_FULL}-paxx12-${N}-r3men"   # paxxU-2.0.0.205-paxx12-24-r3men
           echo "Snapmaker $SM_FULL, paxx12-Build $N -> $VER"
-          { echo "SM_FULL=$SM_FULL"; echo "VER=$VER"; echo "BIN=U1_${VER}_upgrade.bin"; } >> "$GITHUB_ENV"
+          MVER="maceU-${SM_FULL}-paxx12-${N}-r3men"  # Variante mit multiACE (mehrere Anycubic ACE)
+          { echo "SM_FULL=$SM_FULL"; echo "VER=$VER"; echo "BIN=U1_${VER}_upgrade.bin";
+            echo "MVER=$MVER"; echo "MBIN=U1_${MVER}_upgrade.bin"; } >> "$GITHUB_ENV"
 
       - name: R3men-Mod einhängen
         run: |
@@ -113,30 +121,82 @@ jobs:
           export GIT_VERSION="v$VER"           # erscheint am Drucker als Firmware-Version
           ./dev.sh make build PROFILE=extended-$MOD_NAME OUTPUT_FILE="$BIN"
 
-      - name: Gegenprobe im gebauten Rootfs
+      - name: Gegenprobe im gebauten Rootfs (alle printer*/factory*.cfg)
         working-directory: fw
         run: |
           set -euo pipefail
-          CFG=tmp/firmware/rootfs/home/lava/origin_printer_data/config/printer.cfg
-          sudo awk '/^\[thermistor R3men_bed\]/,/^max_temp_overshoot/' "$CFG" | tee r3men_section.txt
-          sudo grep -A3 '^\[stepper_z\]' "$CFG" || true
-          sudo grep -q '^sensor_type: R3men_bed' "$CFG"
+          DIR=tmp/firmware/rootfs/home/lava/origin_printer_data/config
+          TOOL="overlays/mods/$MOD_NAME/01-r3men-bed/tools/apply_r3men_bed.py"
+          mapfile -t CFGS < <(sudo find "$DIR" -maxdepth 1 \( -name 'printer*.cfg' -o -name 'factory*.cfg' \) | sort)
+          printf '%s\n' "${CFGS[@]}"
+          for f in printer.cfg printer_v2.cfg; do
+            sudo test -f "$DIR/$f" || { echo "FEHLER: $f fehlt im Rootfs"; exit 1; }
+          done
+          sudo python3 "$TOOL" --check "${CFGS[@]}"
+          # V2-Board: paxx12-Extended-Anpassungen (Includes, Purifier) auch in printer_v2.cfg?
+          sudo python3 "overlays/mods/$MOD_NAME/02-v2-extended/tools/port_extended_v2.py" --rootfs tmp/firmware/rootfs --check
+          : > r3men_section.txt
+          for f in printer.cfg printer_v2.cfg; do
+            {
+              echo "# ===== $f ====="
+              sudo grep -n -A1 '^# autom\. Task R3men-Heatbed' "$DIR/$f" | grep -v '^--$'
+              echo
+            } >> r3men_section.txt
+          done
+          cat r3men_section.txt
+
+      - name: maceU bauen (PROFILE=extended-multiace-${{ env.MOD_NAME }})
+        working-directory: fw
+        env:
+          CI: "true"
+        run: |
+          set -euo pipefail
+          if [ ! -d overlays/mods/multiace ]; then
+            echo "::warning::paxx12 $TAG hat (noch) keinen multiACE-Mod – maceU wird diesmal nicht gebaut"
+            echo "MACE=0" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          export GIT_VERSION="v$MVER"
+          ./dev.sh make build PROFILE=extended-multiace-$MOD_NAME OUTPUT_FILE="$MBIN"
+          echo "MACE=1" >> "$GITHUB_ENV"
+
+      - name: Gegenprobe maceU (R3men, V2, multiACE vorhanden)
+        if: env.MACE == '1'
+        working-directory: fw
+        run: |
+          set -euo pipefail
+          R=tmp/firmware/rootfs
+          DIR=$R/home/lava/origin_printer_data/config
+          mapfile -t CFGS < <(sudo find "$DIR" -maxdepth 1 \( -name 'printer*.cfg' -o -name 'factory*.cfg' \) | sort)
+          sudo python3 "overlays/mods/$MOD_NAME/01-r3men-bed/tools/apply_r3men_bed.py" --check "${CFGS[@]}"
+          sudo python3 "overlays/mods/$MOD_NAME/02-v2-extended/tools/port_extended_v2.py" --rootfs "$R" --check
+          sudo test -x "$R/usr/local/sbin/multiace-control" || { echo "FEHLER: multiACE fehlt im maceU-Image"; exit 1; }
+          echo "maceU: R3men + V2 + multiACE OK"
 
       - name: Release-Notes
         working-directory: fw
         run: |
           {
-            echo "**${VER}** – Snapmaker-Basis **${SM_FULL}**, paxx12 **${TAG}**, + R3men Graphite Heated Bed"
+            echo "**${VER}** – Snapmaker-Basis **${SM_FULL}**, paxx12 **${TAG}**, + R3men Graphite Heated Bed (V1 + V2-Board, inkl. bed_mesh; paxx12-Extended auch für V2-Board)"
             echo
             echo "Upstream-Release: https://github.com/${UPSTREAM}/releases/tag/${TAG}"
             echo
-            echo "SHA256: \`$(sha256sum "$BIN" | cut -d' ' -f1)\`"
+            echo "SHA256 ${BIN}: \`$(sha256sum "$BIN" | cut -d' ' -f1)\`"
+            if [ "${MACE:-0}" = "1" ]; then
+              echo
+              echo "**maceU** (= paxxU + multiACE für mehrere Anycubic ACE): \`${MBIN}\`"
+              echo
+              echo "SHA256 ${MBIN}: \`$(sha256sum "$MBIN" | cut -d' ' -f1)\`"
+            else
+              echo
+              echo "maceU wurde diesmal nicht gebaut (paxx12 ${TAG} ohne multiACE-Mod)."
+            fi
             echo
             echo "Installation: .bin auf FAT32-USB-Stick -> Settings > About > Firmware Version > Local Update"
             echo
             echo "Nach dem Flashen in Snapmaker Orca die Druckhöhe auf 260 mm setzen (falls noch nicht geschehen)."
             echo
-            echo '<details><summary>Eingespielte Konfiguration</summary>'
+            echo '<details><summary>Geänderte Stellen (# autom. Task R3men-Heatbed)</summary>'
             echo
             echo '```ini'
             cat r3men_section.txt
@@ -150,8 +210,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum "$BIN" > "$BIN.sha256"
+          FILES=("$BIN" "$BIN.sha256")
+          if [ "${MACE:-0}" = "1" ]; then
+            sha256sum "$MBIN" > "$MBIN.sha256"
+            FILES+=("$MBIN" "$MBIN.sha256")
+          fi
           gh release delete "$OWN" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
-          gh release create "$OWN" "$BIN" "$BIN.sha256" -R "$GITHUB_REPOSITORY" \
+          gh release create "$OWN" "${FILES[@]}" -R "$GITHUB_REPOSITORY" \
             --title "$VER" --notes-file notes.md --target "${{ github.sha }}"
 
       - name: Push-Benachrichtigung (optional, ntfy)
@@ -163,5 +228,18 @@ jobs:
             -H "Title: Neue U1-Firmware: $VER" \
             -H "Tags: printer" \
             -H "Click: ${{ github.server_url }}/${{ github.repository }}/releases/tag/$OWN" \
-            -d "paxx12 $TAG + R3men Bed ist gebaut und bereit zum Download." \
+            -d "paxx12 $TAG + R3men Bed ist gebaut (paxxU$([ "${MACE:-0}" = 1 ] && echo ' + maceU')) und bereit zum Download." \
+            "$NTFY_SERVER/$NTFY_TOPIC"
+
+      - name: Push-Benachrichtigung bei Fehler (optional, ntfy)
+        if: failure() && env.NTFY_TOPIC != ''
+        env:
+          NTFY_SERVER: ${{ vars.NTFY_SERVER || 'https://ntfy.sh' }}
+        run: |
+          curl -fsS \
+            -H "Title: paxxU-Build FEHLGESCHLAGEN" \
+            -H "Tags: warning" \
+            -H "Priority: high" \
+            -H "Click: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            -d "Build abgebrochen – meist hat sich die Firmware geändert (Prüfschritt R3men/V2). Log ansehen." \
             "$NTFY_SERVER/$NTFY_TOPIC"
